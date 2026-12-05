@@ -25,69 +25,13 @@ _IMPORT_LEGACY_NXP_JNI()
         0 0 644 "u:object_r:system_lib_file:s0"
 
     if [ "$ABI_DIR" = "lib64" ]; then
-        # Replacing the source vendor with an older target vendor also removes
-        # its Android 16 NFC interface libraries.  Both the legacy NXP HAL and
-        # libnfc-nxpsn.so list these sonames in DT_NEEDED, so the HAL exits
-        # before NfcService can publish an NfcAdapter when they are absent.
-        # Use the pa3q interface stack that accompanies the modern NFC JNI,
-        # while retaining the target's chip-specific HAL, firmware,
-        # configuration and Samsung ABI.
-        # Do not mix these interfaces with the older target system copies: this
-        # test intentionally keeps all four NFC interface generations from the
-        # same donor family.
-        for NFC_INTERFACE_LIB in \
-            "android.hardware.nfc@1.0.so" \
-            "android.hardware.nfc@1.1.so" \
-            "android.hardware.nfc@1.2.so" \
-            "android.hardware.nfc-V1-ndk.so"; do
-            NFC_INTERFACE_SOURCE="$SRC_DIR/prebuilts/samsung/pa3qzcx/vendor/lib64/$NFC_INTERFACE_LIB"
-
-            if [ ! -f "$NFC_INTERFACE_SOURCE" ]; then
-                _LOG "Missing pa3q NFC interface dependency: $NFC_INTERFACE_LIB"
-                return 1
+        if [ "$SOURCE_PLATFORM_SDK_VERSION" -ge 37 ]; then
+            if [ -f "$FW_DIR/$SOURCE_FIRMWARE_PATH/system/$GENERIC_PATH" ]; then
+                ADD_TO_WORK_DIR "$SOURCE_FIRMWARE" "system" "$GENERIC_PATH" \
+                    0 0 644 "u:object_r:system_lib_file:s0"
+            else
+                DELETE_FROM_WORK_DIR "system" "$GENERIC_PATH"
             fi
-
-            # The legacy target exposes these interfaces from /system/lib64
-            # to its vendor processes. Keep the stock layout and remove the
-            # source device's private vendor copy.
-            if [ -f "$WORK_DIR/vendor/lib64/$NFC_INTERFACE_LIB" ]; then
-                rm -f "$WORK_DIR/vendor/lib64/$NFC_INTERFACE_LIB"
-                NFC_INTERFACE_PATTERN="${NFC_INTERFACE_LIB//./\\.}"
-                sed -i "\\|^vendor/lib64/$NFC_INTERFACE_PATTERN |d" \
-                    "$WORK_DIR/configs/fs_config-vendor"
-                sed -i "\\|^/vendor/lib64/$NFC_INTERFACE_PATTERN |d" \
-                    "$WORK_DIR/configs/file_context-vendor"
-            fi
-            cp -f "$NFC_INTERFACE_SOURCE" \
-                "$WORK_DIR/system/system/lib64/$NFC_INTERFACE_LIB"
-            SET_METADATA "system" "system/lib64/$NFC_INTERFACE_LIB" \
-                0 0 644 "u:object_r:system_lib_file:s0"
-        done
-
-        if [ -f "$FW_DIR/$TARGET_FIRMWARE_PATH/system/system/lib64/vendor.samsung.hardware.nfc@2.0.so" ]; then
-            ADD_TO_WORK_DIR "$TARGET_FIRMWARE" "system" \
-                "system/lib64/vendor.samsung.hardware.nfc@2.0.so" \
-                0 0 644 "u:object_r:system_lib_file:s0"
-        fi
-    fi
-
-    # Samsung's pre-U NFC JNI uses the old Java method capitalization.
-    if [ "$TARGET_PLATFORM_SDK_VERSION" -lt 34 ]; then
-        sed -i "s/\<CoverAttached\>/coverAttached/g" "$WORK_DIR/system/$JNI_PATH"
-        sed -i "s/\<StartLedCover\>/startLedCover/g" "$WORK_DIR/system/$JNI_PATH"
-        sed -i "s/\<StopLedCover\>/stopLedCover/g" "$WORK_DIR/system/$JNI_PATH"
-        sed -i "s/\<TransceiveLedCover\>/transceiveLedCover/g" "$WORK_DIR/system/$JNI_PATH"
-    fi
-
-    # API 36+ uses a vendor-neutral JNI that can talk to both AIDL and legacy
-    # HIDL NFC HALs. On Android 17 (SDK 37+), retain the source firmware's
-    # matching API 37 libnfc_nci_jni.so so NfcNciApex JNI signatures match;
-    # on API 36, use the pa3qzcx prebuilt.
-    if [ "$ABI_DIR" = "lib64" ]; then
-        if [ "$SOURCE_PLATFORM_SDK_VERSION" -ge 37 ] && \
-                [ -f "$FW_DIR/$SOURCE_FIRMWARE_PATH/system/$GENERIC_PATH" ]; then
-            ADD_TO_WORK_DIR "$SOURCE_FIRMWARE" "system" "$GENERIC_PATH" \
-                0 0 644 "u:object_r:system_lib_file:s0"
             for NFC_EXTN_LIB in "libnfc_prop_extn.so" "libnfc_vendor_extn.so"; do
                 if [ -f "$FW_DIR/$SOURCE_FIRMWARE_PATH/system/system/lib64/$NFC_EXTN_LIB" ]; then
                     ADD_TO_WORK_DIR "$SOURCE_FIRMWARE" "system" "system/lib64/$NFC_EXTN_LIB" \
