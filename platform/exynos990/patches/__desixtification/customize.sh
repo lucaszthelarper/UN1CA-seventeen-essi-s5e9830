@@ -61,6 +61,31 @@ INSTALL_DESIX_RUNTIME32_STANDALONE()
         SET_METADATA "system" "system/lib/$BIONIC_LIB" 0 0 644 \
             "u:object_r:system_lib_file:s0" || return 1
     done
+
+    local I18N_APEX="$SRC_DIR/prebuilts/samsung/r11sxxx/system/apex/com.android.i18n.apex"
+    local I18N_DECODED="$RUNTIME_ROOT/i18n_donor"
+    local I18N_PAYLOAD="$RUNTIME_ROOT/i18n_payload"
+    local ICU_LIB
+
+    [ -f "$I18N_APEX" ] || {
+        LOGE "Missing r11s I18n APEX for standalone ARM32 ICU compatibility"
+        return 1
+    }
+    LOG "- Extracting standalone ARM32 ICU libraries from r11s I18n"
+    EVAL "apktool d -j \"$(nproc)\" -o \"$I18N_DECODED\" -r \"$I18N_APEX\""
+    EXTRACT_EXT4_IMAGE "$I18N_DECODED/unknown/apex_payload.img" "$I18N_PAYLOAD" \
+        "$RUNTIME_ROOT/i18n_fs_config" "$RUNTIME_ROOT/i18n_file_contexts" || return 1
+    if [ ! -f "$I18N_PAYLOAD/lib/libandroidicu.so" ]; then
+        LOGE "r11s I18n APEX lacks ARM32 libandroidicu.so"
+        return 1
+    fi
+    for ICU_LIB in "$I18N_PAYLOAD/lib"/*.so; do
+        [ -f "$ICU_LIB" ] || continue
+        cp -a "$ICU_LIB" "$WORK_DIR/system/system/lib/$(basename "$ICU_LIB")" || return 1
+        SET_METADATA "system" "system/lib/$(basename "$ICU_LIB")" 0 0 644 \
+            "u:object_r:system_lib_file:s0" || return 1
+    done
+
     rm -rf "$RUNTIME_ROOT"
 }
 
