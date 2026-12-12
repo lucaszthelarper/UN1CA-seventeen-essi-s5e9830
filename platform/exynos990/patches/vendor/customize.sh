@@ -73,5 +73,17 @@ else
     ADD_TO_WORK_DIR "a73xqxx" "vendor" "lib64/android.hardware.light-V1-ndk_platform.so"
     ADD_TO_WORK_DIR "a73xqxx" "vendor" "lib64/vendor.samsung.hardware.light-V1-ndk_platform.so"
 fi
+
+# Force software decoding for AVC/VP8/VP9 to prevent Exynos 990 YUV stride chroma shifts in WebRTC calls
+for CODEC_XML in "$WORK_DIR/vendor/etc/media_codecs.xml" \
+                 "$WORK_DIR/vendor/etc/media_codecs_performance.xml" \
+                 "$WORK_DIR/vendor/etc/media_codecs_c2.xml"; do
+    [ -f "$CODEC_XML" ] || continue
+    sed -i -E \
+        -e '/<MediaCodec name="(OMX\.Exynos|c2\.exynos)\.(avc|vp8|vp9)\.decoder"/,/<\/MediaCodec>/d' \
+        "$CODEC_XML"
+done
+unset CODEC_XML
+
 LOG_STEP_OUT
 unset BLOBS_LIST P3S_VENDOR_LIBS VIBRATOR_DONOR VIBRATOR_IMPL VIBRATOR_CORE blob
