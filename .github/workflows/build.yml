@@ -22,10 +22,9 @@ on:
           - y2s
           - z3s
       build_type:
-        description: 'Build type (debug = Pixeldrain only, test = + GitHub release, release = + OTA manifest)'
+        description: 'Build type (test = Pixeldrain only, release = + GitHub release, + OTA manifest)'
         type: choice
         options:
-          - debug
           - test
           - release
         default: debug
