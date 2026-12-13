@@ -916,6 +916,8 @@ if ! $PRESERVE_NATIVE_DISPLAY_STACK && { [[ "$SOURCE_LCD_CONFIG_SEAMLESS_BRT" !=
                 "$SOURCE_LCD_CONFIG_SEAMLESS_LUX" \
                 "$TARGET_LCD_CONFIG_SEAMLESS_LUX"
         fi
+    elif [[ "$SOURCE_LCD_CONFIG_SEAMLESS_BRT" == "none" ]] && [[ "$SOURCE_LCD_CONFIG_SEAMLESS_LUX" == "none" ]]; then
+        :
     else
         # TODO handle these conditions
         LOG_MISSING_PATCHES "SOURCE_LCD_CONFIG_SEAMLESS_BRT" "TARGET_LCD_CONFIG_SEAMLESS_BRT" || true
