@@ -46,8 +46,8 @@ jobs:
         env:
           SELECTED_TARGET: ${{ github.event.inputs.target || 'all' }}
         run: |
-       if [[ "$SELECTED_TARGET" == "all" ]]; then
-         matrix='["c1s","c2s","r8s","x1s","y2s","z3s"]'
+          if [[ "$SELECTED_TARGET" == "all" ]]; then
+            matrix='["c1s","c2s","r8s","x1s","y2s","z3s"]'
           else
             matrix="$(jq -cn --arg target "$SELECTED_TARGET" '[$target]')"
           fi
