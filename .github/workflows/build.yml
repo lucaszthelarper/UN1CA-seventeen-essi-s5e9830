@@ -116,9 +116,11 @@ jobs:
           if [ -n "${{ secrets.OTA_KEY_PK8 }}" ] && [ -n "${{ secrets.OTA_KEY_PEM }}" ]; then
             echo -n "${{ secrets.OTA_KEY_PK8 }}" | base64 --decode > security/unica_ota.pk8
             echo -n "${{ secrets.OTA_KEY_PEM }}" | base64 --decode > security/unica_ota.x509.pem
-          else
+          elif [ -s security/unica_platform.pk8 ] && [ -s security/unica_platform.x509.pem ]; then
             cp -f security/unica_platform.pk8 security/unica_ota.pk8
             cp -f security/unica_platform.x509.pem security/unica_ota.x509.pem
+          else
+            ./scripts/generate_ota_key.sh
           fi
 
       - name: Generate build config
