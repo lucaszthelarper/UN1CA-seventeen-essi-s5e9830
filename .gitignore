@@ -21,3 +21,5 @@ __pycache__/
 security/unica_platform.pk8
 security/unica_platform.x509.pem
 mkbootimg.py
+security/unica_ota.pk8
+security/unica_ota.x509.pem

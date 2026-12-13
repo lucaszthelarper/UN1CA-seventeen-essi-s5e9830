@@ -9,7 +9,7 @@ TMP_DIR="$OUT_DIR/target/$TARGET_CODENAME/zip"
 
 PRIVATE_KEY_PATH="$SRC_DIR/security/"
 PUBLIC_KEY_PATH="$SRC_DIR/security/"
-if $ROM_IS_OFFICIAL; then
+if ${ROM_OTA_ENABLED:-false} || $ROM_IS_OFFICIAL; then
     PRIVATE_KEY_PATH+="unica_ota"
     PUBLIC_KEY_PATH+="unica_ota"
 else
@@ -18,6 +18,11 @@ else
 fi
 PRIVATE_KEY_PATH+=".pk8"
 PUBLIC_KEY_PATH+=".x509.pem"
+
+if [ ! -s "$PRIVATE_KEY_PATH" ] || [ ! -s "$PUBLIC_KEY_PATH" ]; then
+    LOGE "OTA signing key missing; run scripts/generate_ota_key.sh --help"
+    exit 1
+fi
 
 trap 'rm -rf "$TMP_DIR"' EXIT INT
 
@@ -41,19 +46,14 @@ GENERATE_OP_LIST()
         echo "# Add group $SUPER_GROUP_NAME with maximum size $SUPER_GROUP_SIZE"
         echo "add_group $SUPER_GROUP_NAME $SUPER_GROUP_SIZE"
         for p in $PARTITIONS_LIST; do
-            if [ "${TARGET_FILES_FORMAT["target:$p"]}" ]; then
+            if [ -f "$TMP_DIR/$p.img" ]; then
                 echo "# Add partition $p to group $SUPER_GROUP_NAME"
                 echo "add $p $SUPER_GROUP_NAME"
             fi
         done
         for p in $PARTITIONS_LIST; do
-            if [ "${TARGET_FILES_FORMAT["target:$p"]}" ]; then
-                if [ "${TARGET_FILES_FORMAT["target:$p"]}" == "dat" ]; then
-                    # A full payload writes every block of the image.
-                    PARTITION_SIZE="$(python3 -I "$SRC_DIR/scripts/internal/sdat2img.py" --check "$TMP_DIR/$p.transfer.list")" || exit 1
-                else
-                    PARTITION_SIZE="$(GET_IMAGE_SIZE "$TMP_DIR/$p.img")"
-                fi
+            if [ -f "$TMP_DIR/$p.img" ]; then
+                PARTITION_SIZE="$(GET_IMAGE_SIZE "$TMP_DIR/$p.img")"
                 echo "# Grow partition $p from 0 to $PARTITION_SIZE"
                 echo "resize $p $PARTITION_SIZE"
                 OCCUPIED_SPACE=$((OCCUPIED_SPACE + PARTITION_SIZE))
@@ -134,16 +134,10 @@ GENERATE_UPDATER_SCRIPT()
         PRINT_ASSERTIONS "$BUILD_INFO" || exit 1
 
         PRINT_HEADER "$BUILD_INFO" || exit 1
-        if ${FOTA_STATUS_IN_FULL_ZIP:-false}; then
-            PRINT_FOTA_STATUS "FAIL" || exit 1
-        fi
 
         if $TARGET_USE_DYNAMIC_PARTITIONS; then
             # https://android.googlesource.com/platform/build/+/refs/tags/android-15.0.0_r1/tools/releasetools/common.py#4007
             echo -e "\n# --- Start patching dynamic partitions ---\n"
-            if [ -f "$SRC_DIR/target/$TARGET_CODENAME/installer/install-start.edify" ]; then
-                cat "$SRC_DIR/target/$TARGET_CODENAME/installer/install-start.edify"
-            fi
             echo -e "\n# Update dynamic partition metadata\n"
             echo -n 'assert(update_dynamic_partitions(package_extract_file("dynamic_partitions_op_list")'
             if [ -f "$TMP_DIR/unsparse_super_empty.img" ]; then
@@ -210,9 +204,6 @@ GENERATE_UPDATER_SCRIPT()
             cat "$SRC_DIR/target/$TARGET_CODENAME/installer/install-end.edify"
         fi
 
-        if ${FOTA_STATUS_IN_FULL_ZIP:-false}; then
-            PRINT_FOTA_STATUS "DONE" || exit 1
-        fi
         echo    'set_progress(1.000000);'
 
         PRINT_SEPARATOR
@@ -222,25 +213,34 @@ GENERATE_UPDATER_SCRIPT()
 # ]
 
 if [ "$#" != "2" ]; then
-    echo "Usage: build_full_ota_zip <file> <output>" >&2
+    echo "Usage: build_full_ota_zip <target-files zip or directory> <output>" >&2
     exit 1
 fi
 
 TARGET_ZIP="$1"
 OUTPUT_FILE="$2"
 
-# Verified before anything is staged. Partitions come as .img (converted
-# here) or as a full block payload (packaged as is); .img wins when both exist.
-VALIDATE_TARGET_FILES "$TARGET_ZIP" "target" || exit 1
+if [ -d "$TARGET_ZIP" ]; then
+    # Consume the freshly generated staging directory without copying or
+    # compressing its partition images into an intermediate archive.
+    if [ ! -f "$TARGET_ZIP/build_info.txt" ] || [ -e "$TARGET_ZIP/META-INF" ]; then
+        LOGE "Invalid target-files directory: $TARGET_ZIP"
+        exit 1
+    fi
+    TMP_DIR="$(realpath "$TARGET_ZIP")"
+else
+    if ! unzip -l "$TARGET_ZIP" | grep -q "build_info.txt" || unzip -l "$TARGET_ZIP" | grep -q "META-INF"; then
+        LOGE "File not valid: ${TARGET_ZIP//$SRC_DIR\//}"
+        exit 1
+    fi
 
-[ -d "$TMP_DIR" ] && rm -rf "$TMP_DIR"
+    [ -d "$TMP_DIR" ] && rm -rf "$TMP_DIR"
+    mkdir -p "$TMP_DIR"
+    LOG "- Extracting target files"
+    EVAL "unzip -o \"$TARGET_ZIP\" -d \"$TMP_DIR\"" || exit 1
+fi
 mkdir -p "$TMP_DIR/META-INF/com/google/android"
 cp -a "$SRC_DIR/prebuilts/bootable/deprecated-ota/updater" "$TMP_DIR/META-INF/com/google/android/update-binary"
-
-LOG "- Staging target files"
-STAGE_TARGET_FILES "$TARGET_ZIP" "$TMP_DIR/.target-files" || exit 1
-EVAL "find \"$TMP_DIR/.target-files\" -mindepth 1 -maxdepth 1 -exec mv -t \"$TMP_DIR\" {} +" || exit 1
-rmdir "$TMP_DIR/.target-files"
 
 BUILD_INFO="$(cat "$TMP_DIR/build_info.txt")"
 rm -f "$TMP_DIR/build_info.txt"
@@ -259,36 +259,15 @@ if $TARGET_USE_DYNAMIC_PARTITIONS; then
 fi
 
 for p in $PARTITIONS_LIST; do
-    case "${TARGET_FILES_FORMAT["target:$p"]}" in
-        img|img-nomap)
-            # Staged files are hard links to the stored target files and
-            # img2sdat writes <p>.transfer.list/.new.dat/.patch.dat here: drop
-            # any staged payload for this partition first so it never writes
-            # through a link.
-            rm -f "$TMP_DIR/$p.transfer.list" "$TMP_DIR/$p.new.dat" \
-                "$TMP_DIR/$p.new.dat.br" "$TMP_DIR/$p.patch.dat"
+    if [ ! -f "$TMP_DIR/$p.img" ]; then
+        continue
+    fi
 
-            LOG "- Converting $p.img to $p.new.dat"
-            TGT_MAP_ARG=""
-            [ -f "$TMP_DIR/$p.map" ] && TGT_MAP_ARG="--tgt-block-map \"$TMP_DIR/$p.map\""
-            EVAL "img2sdat -o \"$TMP_DIR\" $TGT_MAP_ARG \"$TMP_DIR/$p.img\"" || exit 1
-            rm -f "$TMP_DIR/$p.img" "$TMP_DIR/$p.map"
-            ;;
-        dat)
-            LOG "- Using the $p block payload from the target files"
-            if [ -f "$TMP_DIR/$p.new.dat.br" ]; then
-                rm -f "$TMP_DIR/$p.new.dat"
-            fi
-            if [ ! -f "$TMP_DIR/$p.patch.dat" ]; then
-                : > "$TMP_DIR/$p.patch.dat"
-            fi
-            ;;
-        *)
-            continue
-            ;;
-    esac
+    LOG "- Converting $p.img to $p.new.dat"
+    EVAL "img2sdat -o \"$TMP_DIR\" --tgt-block-map \"$TMP_DIR/$p.map\" \"$TMP_DIR/$p.img\"" || exit 1
+    rm -f "$TMP_DIR/$p.img" "$TMP_DIR/$p.map"
 
-    if ! $DEBUG && [ -f "$TMP_DIR/$p.new.dat" ]; then
+    if ! $DEBUG; then
         LOG "- Compressing $p.new.dat"
         # https://android.googlesource.com/platform/build/+/refs/tags/android-15.0.0_r1/tools/releasetools/common.py#3585
         EVAL "brotli --quality=6 --output=\"$TMP_DIR/$p.new.dat.br\" \"$TMP_DIR/$p.new.dat\"" || exit 1
@@ -307,7 +286,7 @@ GENERATE_OTA_METADATA
 
 if [ -d "$SRC_DIR/target/$TARGET_CODENAME/installer/root" ]; then
     LOG "- Copying target custom install files"
-    EVAL "cp -a --remove-destination \"$SRC_DIR/target/$TARGET_CODENAME/installer/root/\"* \"$TMP_DIR\"" || exit 1
+    EVAL "cp -a \"$SRC_DIR/target/$TARGET_CODENAME/installer/root/\"* \"$TMP_DIR\"" || exit 1
 fi
 
 if [ -f "$SRC_DIR/target/$TARGET_CODENAME/installer/customize.sh" ]; then
@@ -325,13 +304,9 @@ EVAL "rm -f \"$TMP_DIR/rom.zip\"" || exit 1
 # https://android.googlesource.com/platform/build/+/refs/tags/android-15.0.0_r1/tools/releasetools/ota_utils.py#184
 # https://android.googlesource.com/platform/build/+/refs/tags/android-15.0.0_r1/tools/releasetools/ota_utils.py#186
 EVAL "cd \"$TMP_DIR\" && 7z a -tzip -mx=0 -mmt=$(nproc) $TMP_DIR/rom.zip -r *.patch.dat -ir!META-INF/com/android/* -i!*.new.dat.br" || exit 1
-if $DEBUG; then
-    EVAL "cd \"$TMP_DIR\" && 7z a -tzip -mx=0 -mmt=$(nproc) $TMP_DIR/rom.zip -r * -xr!META-INF/com/android/* -x!*.new.dat.br -x!*.patch.dat -x!rom.zip" || exit 1
-else
-    EVAL "cd \"$TMP_DIR\" && 7z a -tzip -mx=3 -mmt=$(nproc) $TMP_DIR/rom.zip -r * -xr!META-INF/com/android/* -x!*.new.dat.br -x!*.patch.dat -x!rom.zip" || exit 1
-fi
+EVAL "cd \"$TMP_DIR\" && 7z a -tzip -mx=3 -mmt=$(nproc) $TMP_DIR/rom.zip -r * -xr!META-INF/com/android/* -x!*.new.dat.br -x!*.patch.dat -x!rom.zip" || exit 1
 
-if ! $DEBUG || $ROM_IS_OFFICIAL; then
+if ! $DEBUG || $ROM_IS_OFFICIAL || ${ROM_OTA_ENABLED:-false}; then
     LOG "- Signing zip"
     EVAL "signapk -w \"$PUBLIC_KEY_PATH\" \"$PRIVATE_KEY_PATH\" \"$TMP_DIR/rom.zip\" \"$OUTPUT_FILE\"" || exit 1
     rm -f "$TMP_DIR/rom.zip"

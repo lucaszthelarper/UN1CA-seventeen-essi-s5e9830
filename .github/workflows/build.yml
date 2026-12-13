@@ -4,8 +4,23 @@ on:
   push:
     branches:
       - 'seventeen'
+    paths-ignore:
+      - 'ota/manifest.json'
   workflow_dispatch:
     inputs:
+      target:
+        description: 'Choose 1 target device to build'
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - c1s
+          - c2s
+          - r8s
+          - x1s
+          - y2s
+          - z3s
       build_type:
         description: 'Build type (debug = Pixeldrain only, test = + GitHub release, release = + OTA XML)'
         type: choice
@@ -14,21 +29,40 @@ on:
           - test
           - release
         default: debug
-    branches:
-      - 'seventeen'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  prepare-matrix:
+    name: Prepare matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.generate-matrix.outputs.matrix }}
+    steps:
+      - name: Generate CI matrix
+        id: generate-matrix
+        env:
+          SELECTED_TARGET: ${{ github.event.inputs.target || 'all' }}
+        run: |
+       if [[ "$SELECTED_TARGET" == "all" ]]; then
+         matrix='["c1s","c2s","r8s","x1s","y2s","z3s"]'
+          else
+            matrix="$(jq -cn --arg target "$SELECTED_TARGET" '[$target]')"
+          fi
+          echo "$matrix"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
   build:
+    name: Build (${{ matrix.target }})
+    needs: prepare-matrix
     runs-on: ubuntu-24.04
 
     strategy:
       fail-fast: false
       matrix:
-        target: [c1s, c2s, x1s, y2s, z3s]
+        target: ${{ fromJSON(needs.prepare-matrix.outputs.matrix) }}
 
     steps:
       - name: Checkout repo
@@ -66,17 +100,44 @@ jobs:
         run: |
           sudo apt update
           DEBIAN_FRONTEND=noninteractive sudo apt install -yq \
-            attr ccache clang ffmpeg libbrotli-dev libbz2-dev \
+            attr ccache clang ffmpeg jq libbrotli-dev libbz2-dev \
             libgtest-dev libprotobuf-dev libunwind-dev libpcre2-dev \
             libzstd-dev lld protobuf-compiler webp \
             build-essential g++-aarch64-linux-gnu gcc-aarch64-linux-gnu python-is-python3 python3 wget
           wget https://raw.githubusercontent.com/kdrag0n/kramflash/refs/heads/master/mkbootimg.py && sudo ln -sf $(pwd)/mkbootimg.py /usr/bin/mkbootimg && chmod +x /usr/bin/mkbootimg
-          sudo modprobe erofs f2fs
+          sudo modprobe erofs || true
+          sudo modprobe f2fs || true
 
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          umask 077
           echo -n "${{ secrets.PLATFORM_KEY_PK8 }}" | base64 --decode > security/unica_platform.pk8
           echo -n "${{ secrets.PLATFORM_KEY_PEM }}" | base64 --decode > security/unica_platform.x509.pem
+
+          if [ -n "${{ secrets.OTA_KEY_PK8 }}" ] && [ -n "${{ secrets.OTA_KEY_PEM }}" ]; then
+            echo -n "${{ secrets.OTA_KEY_PK8 }}" | base64 --decode > security/unica_ota.pk8
+            echo -n "${{ secrets.OTA_KEY_PEM }}" | base64 --decode > security/unica_ota.x509.pem
+          else
+            cp -f security/unica_platform.pk8 security/unica_ota.pk8
+            cp -f security/unica_platform.x509.pem security/unica_ota.x509.pem
+          fi
+
+      - name: Generate build config
+        run: |
+          source ./buildenv.sh ${{ matrix.target }}
+          {
+            echo "DEBUG=$DEBUG"
+            echo "SRC_DIR=$SRC_DIR"
+            echo "OUT_DIR=$OUT_DIR"
+            echo "ODIN_DIR=$ODIN_DIR"
+            echo "FW_DIR=$FW_DIR"
+            echo "TOOLS_DIR=$TOOLS_DIR"
+            echo "APKTOOL_DIR=$APKTOOL_DIR"
+            echo "WORK_DIR=$WORK_DIR"
+            echo "TMP_DIR=$TMP_DIR"
+          } >> "$GITHUB_ENV"
+          sed -e "/Automatically/d" -e "s/\"//g" "$OUT_DIR/config.sh" >> "$GITHUB_ENV"
+          echo "$TOOLS_DIR/bin" >> "$GITHUB_PATH"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
@@ -105,24 +166,22 @@ jobs:
         run: |
           source ./buildenv.sh ${{ matrix.target }}
           ./scripts/extract_fw.sh
-      
+
       - name: Build ROM
         env:
           GH_TOKEN: ${{ secrets.PAT }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           source ./buildenv.sh ${{ matrix.target }}
           ./scripts/make_rom.sh
-          
-      - name: Upload to Pixeldrain, GitHub Release, Split, XML
+
+      - name: Upload to Pixeldrain and Update OTA Manifest
         if: github.event_name == 'workflow_dispatch'
         env:
           PIXELDRAIN_API_KEY: ${{ secrets.PD_API }}
           GH_TOKEN: ${{ secrets.PAT }}
-          RELEASE_REPO: ${{ github.repository }}
           BUILD_TYPE: ${{ github.event.inputs.build_type }}
         run: |
-          mkdir -p split_tmp
-
           for file in out/*.zip; do
             if [ ! -f "$file" ]; then
               echo "No ZIP files found to upload."
@@ -131,96 +190,68 @@ jobs:
 
             FILE_NAME=$(basename "$file")
             FILE_SIZE=$(stat -c%s "$file")
-            FILE_MD5=$(md5sum "$file" | awk '{print $1}')
+            FILE_SHA256=$(sha256sum "$file" | awk '{print $1}')
             VERSION=$(echo "$FILE_NAME" | grep -oP '\d+\.\d+\.\d+')
-            BUILD_DATE=$(date +%Y-%m-%d)
+            BUILD_TS=$(date +%s)
+            PATCH_LEVEL=$(grep -m1 '^ro.build.version.security_patch=' "$OUT_DIR/config.sh" 2>/dev/null | cut -d'=' -f2 | tr -d '"')
+            [ -n "$PATCH_LEVEL" ] || PATCH_LEVEL="$(date +%Y-%m-05)"
 
             # Always upload to Pixeldrain
             echo "Uploading $FILE_NAME to Pixeldrain..."
             RESPONSE=$(curl -s -T "$file" -u :$PIXELDRAIN_API_KEY https://pixeldrain.com/api/file/)
             FILE_ID=$(echo "$RESPONSE" | jq -r '.id')
-            PIXEL_URL="https://pixeldrain.com/u/$FILE_ID"
-            echo "Pixeldrain URL: $PIXEL_URL"
+            PIXEL_DIRECT_URL="https://pixeldrain.com/api/file/$FILE_ID"
+            echo "Pixeldrain Page: https://pixeldrain.com/u/$FILE_ID"
+            echo "Pixeldrain Direct OTA URL: $PIXEL_DIRECT_URL"
 
-            # Split + GitHub Release for release + test
-            PART_LINKS=()
-            if [ "$BUILD_TYPE" = "release" ] || [ "$BUILD_TYPE" = "test" ]; then
-              echo "Splitting $FILE_NAME into 6 parts..."
-              cd split_tmp
-              split -d -n 6 "../$file" "${FILE_NAME}.part_"
-              cd ..
-
-              TAG_NAME="v$VERSION-${{ matrix.target }}"
-              RELEASE_NAME="${VERSION}-${{ matrix.target }}-${BUILD_DATE}"
-
-              echo "Creating GitHub Release: $RELEASE_NAME"
-
-              RELEASE_DATA=$(jq -n \
-                --arg tag "$TAG_NAME" \
-                --arg name "$RELEASE_NAME" \
-                '{ tag_name: $tag, name: $name, draft: false, prerelease: false }')
-
-              RELEASE_RESPONSE=$(curl -s -X POST \
-                -H "Authorization: token $GH_TOKEN" \
-                -H "Content-Type: application/json" \
-                -d "$RELEASE_DATA" \
-                https://api.github.com/repos/$RELEASE_REPO/releases)
-
-              RELEASE_ID=$(echo "$RELEASE_RESPONSE" | jq -r '.id')
-              if [ "$RELEASE_ID" = "null" ]; then
-                echo "ERROR: Release not created. Check GH_TOKEN and permissions."
-                exit 1
-              fi
-              echo "Release created: $RELEASE_ID"
-
-              # Upload all split parts
-              for part in split_tmp/*; do
-                PART_NAME=$(basename "$part")
-                UPLOAD_RESPONSE=$(curl -s -X POST \
-                  -H "Authorization: token $GH_TOKEN" \
-                  -H "Content-Type: application/octet-stream" \
-                  --data-binary @"$part" \
-                  "https://uploads.github.com/repos/$RELEASE_REPO/releases/$RELEASE_ID/assets?name=$PART_NAME")
-                PART_URL=$(echo "$UPLOAD_RESPONSE" | jq -r '.browser_download_url')
-                PART_LINKS+=("$PART_URL")
-              done
-            fi
-
-            # Generate OTA XML for release only
+            # Update ota/manifest.json on seventeen for release builds
             if [ "$BUILD_TYPE" = "release" ]; then
-              echo "Generating OTA XML..."
-              git clone --single-branch --branch main https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }} updater_repo
-              cd updater_repo
-              git checkout main
-              mkdir -p updater
-              XML_FILE="updater/v2/${{ matrix.target }}.xml"
+              echo "Updating ota/manifest.json..."
+              git clone --single-branch --branch seventeen "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" ota_repo
+              cd ota_repo
+              mkdir -p ota
+              if [ ! -f ota/manifest.json ]; then
+                jq -n --arg repo "https://github.com/${{ github.repository }}" \
+                  '{metadata: {schema_version: 1, repository: $repo, supported_devices: ["c1s", "c2s", "r8s", "x1s", "y2s", "z3s"]}, response: []}' \
+                  > ota/manifest.json
+              fi
 
-              {
-                echo '<?xml version="1.0" encoding="UTF-8"?>'
-                echo '<roms>'
-                echo '  <rom channel="stable">'
-                echo "    <version>$VERSION</version>"
-                echo "    <date>$BUILD_DATE</date>"
-                echo "    <filename>$FILE_NAME</filename>"
-              } > $XML_FILE
+              jq --arg dev "${{ matrix.target }}" \
+                 --arg fn "$FILE_NAME" \
+                 --arg id "$FILE_SHA256" \
+                 --arg patch "$PATCH_LEVEL" \
+                 --arg url "$PIXEL_DIRECT_URL" \
+                 --arg ver "$VERSION" \
+                 --argjson dt "$BUILD_TS" \
+                 --argjson sz "$FILE_SIZE" \
+                 '.response = ([.response[] | select(.device != $dev)] + [{
+                   "datetime": $dt,
+                   "device": $dev,
+                   "filename": $fn,
+                   "id": $id,
+                   "patch": $patch,
+                   "size": $sz,
+                   "urls": [$url],
+                   "version": $ver,
+                   "incremental": 0
+                 }])' ota/manifest.json > ota/manifest.json.tmp && mv ota/manifest.json.tmp ota/manifest.json
 
-              INDEX=1
-              for url in "${PART_LINKS[@]}"; do
-                echo "    <part$INDEX>$url</part$INDEX>" >> $XML_FILE
-                INDEX=$((INDEX+1))
-              done
-
-              {
-                echo "    <md5>$FILE_MD5</md5>"
-                echo "    <size>$FILE_SIZE</size>"
-                echo '  </rom>'
-                echo '</roms>'
-              } >> $XML_FILE
-
-              git add $XML_FILE
-              git commit -m "updater: v2: ${{ matrix.target }}.xml: Update to $VERSION" || true
-              git pull --rebase origin main
-              git push origin main
+              git add ota/manifest.json
+              git commit -m "ota: Update ${{ matrix.target }} to $VERSION" || true
+              git pull --rebase origin seventeen
+              git push origin seventeen
               cd ..
+              rm -rf ota_repo
             fi
           done
+
+      - name: Upload patch diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostics-${{ matrix.target }}-${{ github.sha }}
+          path: |
+            ${{ env.OUT_DIR }}/config.sh
+            ${{ env.APKTOOL_DIR }}/system/framework
+          if-no-files-found: ignore
+          retention-days: 3
