@@ -22,7 +22,7 @@ on:
           - y2s
           - z3s
       build_type:
-        description: 'Build type (debug = Pixeldrain only, test = + GitHub release, release = + OTA XML)'
+        description: 'Build type (debug = Pixeldrain only, test = + GitHub release, release = + OTA manifest)'
         type: choice
         options:
           - debug
@@ -175,11 +175,12 @@ jobs:
           source ./buildenv.sh ${{ matrix.target }}
           ./scripts/make_rom.sh
 
-      - name: Upload to Pixeldrain and Update OTA Manifest
+      - name: Upload to Pixeldrain, GitHub Release (2GB parts), and OTA manifest
         if: github.event_name == 'workflow_dispatch'
         env:
           PIXELDRAIN_API_KEY: ${{ secrets.PD_API }}
           GH_TOKEN: ${{ secrets.PAT }}
+          RELEASE_REPO: ${{ github.repository }}
           BUILD_TYPE: ${{ github.event.inputs.build_type }}
         run: |
           for file in out/*.zip; do
@@ -192,20 +193,61 @@ jobs:
             FILE_SIZE=$(stat -c%s "$file")
             FILE_SHA256=$(sha256sum "$file" | awk '{print $1}')
             VERSION=$(echo "$FILE_NAME" | grep -oP '\d+\.\d+\.\d+')
+            BUILD_DATE=$(date +%Y-%m-%d)
             BUILD_TS=$(date +%s)
             PATCH_LEVEL=$(grep -m1 '^ro.build.version.security_patch=' "$OUT_DIR/config.sh" 2>/dev/null | cut -d'=' -f2 | tr -d '"')
             [ -n "$PATCH_LEVEL" ] || PATCH_LEVEL="$(date +%Y-%m-05)"
 
-            # Always upload to Pixeldrain
+            # Always upload full ZIP to Pixeldrain
             echo "Uploading $FILE_NAME to Pixeldrain..."
             RESPONSE=$(curl -s -T "$file" -u :$PIXELDRAIN_API_KEY https://pixeldrain.com/api/file/)
             FILE_ID=$(echo "$RESPONSE" | jq -r '.id')
             PIXEL_DIRECT_URL="https://pixeldrain.com/api/file/$FILE_ID"
-            echo "Pixeldrain Page: https://pixeldrain.com/u/$FILE_ID"
+            PIXEL_PAGE_URL="https://pixeldrain.com/u/$FILE_ID"
+            echo "Pixeldrain Page: $PIXEL_PAGE_URL"
             echo "Pixeldrain Direct OTA URL: $PIXEL_DIRECT_URL"
 
-            # Update ota/manifest.json on seventeen for release builds
+            # Split into <2GB parts, publish GitHub release, and update ota/manifest.json for release builds
             if [ "$BUILD_TYPE" = "release" ]; then
+              rm -rf split_tmp && mkdir -p split_tmp
+              echo "Splitting $FILE_NAME into 1900MB parts..."
+              split -d -a 3 -b 1900M "$file" "split_tmp/${FILE_NAME}.part_"
+
+              TAG_NAME="v$VERSION-${{ matrix.target }}"
+              RELEASE_NAME="UN1CA $VERSION (${{ matrix.target }}) - $BUILD_DATE"
+              RELEASE_NOTES=$(printf "### Download\n- **Pixeldrain (Full ZIP):** %s\n- **GitHub Release:** Split into 1900 MB parts below (extract \`.part_000\` with 7-Zip/ZArchiver)\n- **SHA-256:** \`%s\`" "$PIXEL_PAGE_URL" "$FILE_SHA256")
+
+              echo "Creating GitHub release: $RELEASE_NAME..."
+              RELEASE_DATA=$(jq -n \
+                --arg tag "$TAG_NAME" \
+                --arg name "$RELEASE_NAME" \
+                --arg body "$RELEASE_NOTES" \
+                '{tag_name: $tag, name: $name, body: $body, draft: false, prerelease: false}')
+
+              RELEASE_RESPONSE=$(curl -s -X POST \
+                -H "Authorization: token $GH_TOKEN" \
+                -H "Content-Type: application/json" \
+                -d "$RELEASE_DATA" \
+                "https://api.github.com/repos/$RELEASE_REPO/releases")
+
+              RELEASE_ID=$(echo "$RELEASE_RESPONSE" | jq -r '.id')
+              if [ "$RELEASE_ID" = "null" ] || [ -z "$RELEASE_ID" ]; then
+                echo "ERROR: Release not created. Response: $RELEASE_RESPONSE"
+                exit 1
+              fi
+              echo "Release created: $RELEASE_ID"
+
+              for part in split_tmp/*; do
+                PART_NAME=$(basename "$part")
+                echo "Uploading $PART_NAME..."
+                curl -f -s -X POST \
+                  -H "Authorization: token $GH_TOKEN" \
+                  -H "Content-Type: application/octet-stream" \
+                  --data-binary @"$part" \
+                  "https://uploads.github.com/repos/$RELEASE_REPO/releases/$RELEASE_ID/assets?name=$PART_NAME" > /dev/null
+              done
+              rm -rf split_tmp
+
               echo "Updating ota/manifest.json..."
               git clone --single-branch --branch seventeen "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" ota_repo
               cd ota_repo
